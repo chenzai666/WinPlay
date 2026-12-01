@@ -4,6 +4,13 @@ All notable changes to WinPlay are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] — 2026-12-01
+
+### 修复
+
+- 首次音频推流启动失败时自动重试一次，接收端未能启动播放时准确报告故障。
+- 修正 Windows 进程音频采集回调，采集就绪后才静音本机。运行中的采集故障会触发自动重连。
+
 ## [0.1.7] — 2026-11-06
 
 ### 修复

@@ -145,19 +145,32 @@ public sealed class GroupSession : IAsyncDisposable
     }
 
     /// <summary>Tees <paramref name="source"/> to every member and starts streaming. Takes ownership of the source.</summary>
-    public async Task StartStreamingAsync(IAudioSource source, double volumeDb = -18)
+    public async Task StartStreamingAsync(IAudioSource source, double volumeDb = -18, CancellationToken ct = default)
     {
         _broadcast = new BroadcastAudioSource(source);
+        var failures = new List<Exception>();
+        var failedMembers = new List<(Member, RaopSession)>();
         foreach (var (member, session) in _members)
         {
             try
             {
-                await session.StartStreamingAsync(_broadcast.CreateBranch(), volumeDb).ConfigureAwait(false);
+                await session.StartStreamingAsync(_broadcast.CreateBranch(), volumeDb, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                failures.Add(ex);
+                failedMembers.Add((member, session));
                 StageChanged?.Invoke(member.Name, $"streaming start failed: {ex.Message}");
             }
+        }
+        if (failures.Count == _members.Count)
+            throw new AggregateException("no group member could start streaming", failures);
+
+        foreach (var failed in failedMembers)
+        {
+            _members.Remove(failed);
+            failed.Item2.Faulted -= OnMemberFaulted;
+            await failed.Item2.DisposeAsync().ConfigureAwait(false);
         }
     }
 

@@ -8,6 +8,9 @@ namespace WinPlay.Core.Audio;
 /// </summary>
 public interface IAudioSource : IDisposable
 {
+    /// <summary>A terminal capture error, distinct from an ordinary silent input.</summary>
+    Exception? CaptureError => null;
+
     void Read(Span<short> interleavedStereo);
 }
 

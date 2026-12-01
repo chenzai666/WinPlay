@@ -11,6 +11,7 @@ public class BroadcastAudioSourceTests
     {
         public long Position { get; private set; }
         public bool Disposed { get; private set; }
+        public Exception? CaptureError { get; set; }
 
         public void Read(Span<short> interleavedStereo)
         {
@@ -19,6 +20,24 @@ public class BroadcastAudioSourceTests
         }
 
         public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public void ExistingBranchesDistinguishCaptureFailureFromSilentInput()
+    {
+        var inner = new CountingSource();
+        using var broadcast = new BroadcastAudioSource(inner);
+        var first = broadcast.CreateBranch();
+        var second = broadcast.CreateBranch();
+        short[] firstSamples = new short[1];
+        first.Read(firstSamples);
+        Assert.Equal(0, firstSamples[0]);
+        Assert.Null(first.CaptureError);
+
+        var failure = new InvalidOperationException("Capture device stopped");
+        inner.CaptureError = failure;
+        Assert.Same(failure, first.CaptureError);
+        Assert.Same(failure, second.CaptureError);
     }
 
     [Fact]

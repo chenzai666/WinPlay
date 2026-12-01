@@ -20,6 +20,7 @@ public sealed class ProcessLoopbackAudioSource : IAudioSource
     private readonly WdlResampler _resampler;
     private readonly int _sourceRate;
     private readonly int _sourceChannels;
+    public Exception? CaptureError => _capture.Error;
 
     private readonly short[] _ring = new short[TargetRate * 2 * 4]; // 4 s stereo
     private readonly object _lock = new();
@@ -42,7 +43,12 @@ public sealed class ProcessLoopbackAudioSource : IAudioSource
 
         _capture = new ProcessLoopbackCapture(_sourceRate, _sourceChannels);
         _capture.SamplesAvailable += OnSamples;
-        _capture.StartExcluding(excludeProcessId);
+        try { _capture.StartExcluding(excludeProcessId); }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     private static (int Rate, int Channels) MixFormat()
@@ -50,7 +56,7 @@ public sealed class ProcessLoopbackAudioSource : IAudioSource
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             var mix = device.AudioClient.MixFormat;
             return (mix.SampleRate, Math.Max(1, mix.Channels));
         }
