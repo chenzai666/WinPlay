@@ -72,29 +72,53 @@ public sealed class StreamController : IAsyncDisposable
     {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, ct);
         var dest = new AudioDestination(entry, volumeDb, cts);
+        await dest.Gate.WaitAsync().ConfigureAwait(false);
         if (!_audio.TryAdd(entry.Key, dest))
         {
+            dest.Gate.Release();
             cts.Dispose();
             return; // already active
         }
 
         try
         {
-            var members = ResolveMembers(entry);
-            var session = await ConnectAudioAsync(entry, members, dest.Cts.Token).ConfigureAwait(false);
-            dest.Session = session;
-            session.Faulted += _ => OnAudioFaulted(dest);
-
-            // "Move" the audio like AirPlay on a Mac: capture the system mix and mute the
-            // local speakers so only the receiver plays (avoids a ~2 s echo). Restored on stop.
-            _mover.EnterStreaming();
-            await session.StartStreamingAsync(_mover.CreateCaptureSource(), volumeDb).ConfigureAwait(false);
+            try { await StartAudioSessionAsync(dest, retryStartup: true).ConfigureAwait(false); }
+            finally { dest.Gate.Release(); }
         }
         catch (Exception ex)
         {
             SessionFailed?.Invoke(entry.Key, ex);
-            await StopAudioAsync(entry.Key).ConfigureAwait(false);
+            await StopAudioAsync(entry.Key, dest).ConfigureAwait(false);
             throw;
+        }
+    }
+
+    // Caller owns the destination gate. Publish only a session whose audio pumps have started.
+    private async Task StartAudioSessionAsync(AudioDestination dest, bool retryStartup = false)
+    {
+        CancellationToken ct = dest.Cts.Token;
+        while (true)
+        {
+            var entry = dest.Entry;
+            var session = await ConnectAudioAsync(entry, ResolveMembers(entry), ct).ConfigureAwait(false);
+            session.Faulted += error => OnAudioFaulted(dest, session, error);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                var capture = _mover.CreateCaptureSource(ct);
+                await session.StartStreamingAsync(capture, dest.VolumeDb, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                dest.Session = session;
+                return;
+            }
+            catch (Exception ex)
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+                if (!retryStartup || ex is OperationCanceledException || ct.IsCancellationRequested) throw;
+                retryStartup = false;
+                SessionStage?.Invoke(entry.Key, $"audio startup failed — retrying: {ex.GetBaseException().Message}");
+                await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+            }
         }
     }
 
@@ -114,7 +138,7 @@ public sealed class StreamController : IAsyncDisposable
     }
 
     /// <summary>Handles a dropped connection: reconnect with backoff unless the destination was stopped.</summary>
-    private void OnAudioFaulted(AudioDestination dest)
+    private void OnAudioFaulted(AudioDestination dest, GroupSession failed, Exception error)
     {
         if (dest.Stopped || dest.Cts.IsCancellationRequested) return;
         _ = Task.Run(async () =>
@@ -122,8 +146,10 @@ public sealed class StreamController : IAsyncDisposable
             await dest.Gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (dest.Stopped || dest.Cts.IsCancellationRequested) return;
-                if (dest.Session is { } dead) { dest.Session = null; await dead.DisposeAsync().ConfigureAwait(false); }
+                if (dest.Stopped || dest.Cts.IsCancellationRequested || !ReferenceEquals(dest.Session, failed)) return;
+                dest.Session = null;
+                SessionStage?.Invoke(dest.Entry.Key, $"audio stream stopped: {error.Message}");
+                await failed.DisposeAsync().ConfigureAwait(false);
 
                 TimeSpan delay = TimeSpan.FromSeconds(2);
                 while (!dest.Stopped && !dest.Cts.IsCancellationRequested)
@@ -134,16 +160,7 @@ public sealed class StreamController : IAsyncDisposable
 
                     try
                     {
-                        var members = ResolveMembers(dest.Entry);
-                        var session = await ConnectAudioAsync(dest.Entry, members, dest.Cts.Token).ConfigureAwait(false);
-                        if (dest.Stopped || dest.Cts.IsCancellationRequested)
-                        {
-                            await session.DisposeAsync().ConfigureAwait(false);
-                            return;
-                        }
-                        dest.Session = session;
-                        session.Faulted += _ => OnAudioFaulted(dest);
-                        await session.StartStreamingAsync(_mover.CreateCaptureSource(), dest.VolumeDb).ConfigureAwait(false);
+                        await StartAudioSessionAsync(dest).ConfigureAwait(false);
                         SessionStage?.Invoke(dest.Entry.Key, "reconnected");
                         return;
                     }
@@ -159,9 +176,12 @@ public sealed class StreamController : IAsyncDisposable
         });
     }
 
-    public async Task StopAudioAsync(string key)
+    public Task StopAudioAsync(string key) =>
+        _audio.TryGetValue(key, out var dest) ? StopAudioAsync(key, dest) : Task.CompletedTask;
+
+    private async Task StopAudioAsync(string key, AudioDestination dest)
     {
-        if (!_audio.TryRemove(key, out var dest)) return;
+        if (!_audio.TryRemove(new KeyValuePair<string, AudioDestination>(key, dest))) return;
         dest.Stopped = true;
         dest.Cts.Cancel();                                  // kills any in-flight reconnect
         await dest.Gate.WaitAsync().ConfigureAwait(false);  // wait out a reconnect mid-flight
@@ -249,7 +269,6 @@ public sealed class StreamController : IAsyncDisposable
         WinPlay.Core.Audio.IAudioSource? mirrorAudio = null;
         if (session.HasAudio && !_audio.ContainsKey(entry.Key))
         {
-            _mover.EnterStreaming();
             mirrorAudio = _mover.CreateCaptureSource();
         }
         _ = session.StartStreamingAsync(source, mirrorAudio);

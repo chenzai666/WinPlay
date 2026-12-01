@@ -20,6 +20,8 @@ public sealed class LoopbackAudioSource : IAudioSource
     private readonly object _lock = new();
     private readonly short[] _ring = new short[TargetRate * 2 * 4]; // 4 s stereo
     private int _ringRead, _ringWrite, _ringCount;
+    private Exception? _captureError;
+    public Exception? CaptureError => Volatile.Read(ref _captureError);
 
     private float[] _floatScratch = new float[16384];
     private float[] _resampleOut = new float[16384];
@@ -37,8 +39,17 @@ public sealed class LoopbackAudioSource : IAudioSource
         _resampler.SetRates(_sourceRate, TargetRate);
 
         _capture.DataAvailable += OnData;
-        _capture.StartRecording();
+        _capture.RecordingStopped += OnRecordingStopped;
+        try { _capture.StartRecording(); }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
+
+    private void OnRecordingStopped(object? sender, StoppedEventArgs e) =>
+        Volatile.Write(ref _captureError, e.Exception ?? new InvalidOperationException("WASAPI loopback stopped"));
 
     private void OnData(object? sender, WaveInEventArgs e)
     {
@@ -116,6 +127,7 @@ public sealed class LoopbackAudioSource : IAudioSource
     public void Dispose()
     {
         _capture.DataAvailable -= OnData;
+        _capture.RecordingStopped -= OnRecordingStopped;
         try { _capture.StopRecording(); } catch (InvalidOperationException) { }
         _capture.Dispose();
     }

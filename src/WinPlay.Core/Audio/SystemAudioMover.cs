@@ -140,7 +140,7 @@ public sealed class SystemAudioMover : IDisposable
     /// (excludes WinPlay itself, survives the endpoint mute); falls back to endpoint
     /// loopback if process loopback can't start, disabling the local mute for this run.
     /// </summary>
-    public IAudioSource CreateCaptureSource()
+    public IAudioSource CreateCaptureSource(CancellationToken ct = default)
     {
         if (_processLoopbackSupported)
         {
@@ -149,17 +149,19 @@ public sealed class SystemAudioMover : IDisposable
             Exception? last = null;
             for (int attempt = 0; attempt < 16; attempt++)
             {
+                ct.ThrowIfCancellationRequested();
                 try
                 {
                     var source = new ProcessLoopbackAudioSource(_ownPid);
                     EnterStreaming();
+                    Trace("using process loopback");
                     return source;
                 }
                 catch (Exception ex) when (!IsPermanentCaptureFailure(ex))
                 {
                     last = ex;
                     if (attempt == 15) break;
-                    Thread.Sleep(500);
+                    if (ct.WaitHandle.WaitOne(500)) ct.ThrowIfCancellationRequested();
                 }
                 catch (Exception ex)
                 {
@@ -168,9 +170,12 @@ public sealed class SystemAudioMover : IDisposable
                 }
             }
             Trace("process loopback gave up: " + last?.Message);
-            lock (_lock) { _processLoopbackSupported = false; }
+            if (last is not null && IsPermanentCaptureFailure(last))
+                lock (_lock) { _processLoopbackSupported = false; }
             ExitStreaming();
         }
+        ct.ThrowIfCancellationRequested();
+        Trace("using endpoint loopback");
         return new LoopbackAudioSource();
     }
 

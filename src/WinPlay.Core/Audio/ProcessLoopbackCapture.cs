@@ -29,6 +29,8 @@ internal sealed class ProcessLoopbackCapture : IDisposable
     private EventWaitHandle? _event;
     private Thread? _thread;
     private volatile bool _stopped;
+    private Exception? _error;
+    public Exception? Error => Volatile.Read(ref _error);
 
     /// <summary>Capture format is chosen by the caller (usually the system mix rate) so no lossy resample happens here.</summary>
     public int SampleRate => _sampleRate;
@@ -85,19 +87,34 @@ internal sealed class ProcessLoopbackCapture : IDisposable
 
     private void CaptureLoop()
     {
-        while (!_stopped)
+        try
         {
-            if (!_event!.WaitOne(100)) continue;
-            while (_capture!.GetNextPacketSize(out int frames) == 0 && frames > 0)
+            while (!_stopped)
             {
-                if (_capture.GetBuffer(out IntPtr data, out int framesRead, out uint flags, out _, out _) != 0) break;
-                int total = framesRead * Channels;
-                float[] buffer = new float[total];
-                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && data != IntPtr.Zero)
-                    Marshal.Copy(data, buffer, 0, total);
-                _capture.ReleaseBuffer(framesRead);
-                SamplesAvailable?.Invoke(buffer, framesRead);
+                // Also inspect the client on timeout: a stopped audio engine may stop signaling the event.
+                _event!.WaitOne(100);
+                while (!_stopped)
+                {
+                    Marshal.ThrowExceptionForHR(_capture!.GetNextPacketSize(out int frames));
+                    if (frames == 0) break;
+                    int hr = _capture.GetBuffer(out IntPtr data, out int framesRead, out uint flags, out _, out _);
+                    Marshal.ThrowExceptionForHR(hr);
+                    if (framesRead == 0) break;
+                    int total = framesRead * Channels;
+                    float[] buffer = new float[total];
+                    try
+                    {
+                        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && data != IntPtr.Zero)
+                            Marshal.Copy(data, buffer, 0, total);
+                    }
+                    finally { Marshal.ThrowExceptionForHR(_capture.ReleaseBuffer(framesRead)); }
+                    SamplesAvailable?.Invoke(buffer, framesRead);
+                }
             }
+        }
+        catch (Exception ex)
+        {
+            if (!_stopped) Volatile.Write(ref _error, ex);
         }
     }
 
@@ -123,11 +140,14 @@ internal sealed class ProcessLoopbackCapture : IDisposable
             Marshal.ThrowExceptionForHR(ActivateAudioInterfaceAsync(
                 VirtualDeviceProcessLoopback, ref iid, ref propvariant, handler, out IActivateAudioInterfaceAsyncOperation op));
 
-            if (!handler.Completed.WaitOne(5000))
-                throw new TimeoutException("process-loopback activation timed out");
-            Marshal.ThrowExceptionForHR(op.GetActivateResult(out int activateHr, out object iface));
-            Marshal.ThrowExceptionForHR(activateHr);
-            return (IAudioClient)iface;
+            try
+            {
+                handler.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                Marshal.ThrowExceptionForHR(op.GetActivateResult(out int activateHr, out object iface));
+                Marshal.ThrowExceptionForHR(activateHr);
+                return (IAudioClient)iface;
+            }
+            finally { Marshal.ReleaseComObject(op); }
         }
         finally { Marshal.FreeHGlobal(paramsPtr); }
     }
@@ -164,7 +184,7 @@ internal sealed class ProcessLoopbackCapture : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct PropVariantBlob { public ushort Vt; public ushort R1, R2, R3; public uint BlobSize; public IntPtr BlobData; public IntPtr Padding; }
 
-    [ComImport, Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IActivateAudioInterfaceCompletionHandler
     {
         void ActivateCompleted(IActivateAudioInterfaceAsyncOperation activateOperation);
@@ -178,8 +198,8 @@ internal sealed class ProcessLoopbackCapture : IDisposable
 
     private sealed class ActivateCompletionHandler : IActivateAudioInterfaceCompletionHandler
     {
-        public readonly EventWaitHandle Completed = new(false, EventResetMode.ManualReset);
-        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation op) => Completed.Set();
+        public readonly TaskCompletionSource Completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation op) => Completed.TrySetResult();
     }
 
     [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

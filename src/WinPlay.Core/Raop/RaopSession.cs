@@ -379,13 +379,23 @@ public sealed class RaopSession : IAsyncDisposable
         return false;
     }
 
-    public async Task StartStreamingAsync(IAudioSource source, double volumeDb = -18)
+    public async Task StartStreamingAsync(IAudioSource source, double volumeDb = -18, CancellationToken ct = default)
     {
-        bool followed = await PrepareReceiverClockAsync(_cts.Token).ConfigureAwait(false);
+        using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(startup.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        if (source.CaptureError is { } captureError)
+            throw new InvalidOperationException("Windows audio capture stopped during startup", captureError);
+        bool followed = await PrepareReceiverClockAsync(timeout.Token).ConfigureAwait(false);
         FileLog.AppendTemp("winplay-rtp.log",
             $"{DateTimeOffset.Now:O} shared rtp origin {_startTimestamp} latency={_latencyFrames} follow={(followed ? "receiver" : "local")}");
 
-        await SetVolumeAsync(volumeDb, _cts.Token).ConfigureAwait(false);
+        try { await SetVolumeAsync(volumeDb, timeout.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!startup.IsCancellationRequested && timeout.IsCancellationRequested)
+        {
+            throw new TimeoutException("Receiver did not acknowledge audio startup");
+        }
+        startup.Token.ThrowIfCancellationRequested();
 
         _audioCrypto = new AudioPacketCrypto(_hap!.AudioKey);
         _loops.Add(Task.Run(() => SyncLoopAsync(_cts.Token)));
@@ -449,6 +459,7 @@ public sealed class RaopSession : IAsyncDisposable
             var sw = Stopwatch.StartNew();
             Span<short> samples = stackalloc short[352 * 2];
             bool first = true;
+            bool traceCapture = FileLog.Enabled;
             while (!_stopped)
             {
                 double dueMs = _framesSent * 352000.0 / SampleRate;
@@ -460,7 +471,18 @@ public sealed class RaopSession : IAsyncDisposable
                     continue;
                 }
 
+                if (source.CaptureError is { } captureError)
+                {
+                    Stage($"Windows audio capture stopped (0x{captureError.HResult:X8})");
+                    RaiseFaulted(captureError);
+                    return;
+                }
                 source.Read(samples);
+                if (traceCapture && samples.ContainsAnyExcept((short)0))
+                {
+                    traceCapture = false;
+                    Stage("first non-silent Windows audio samples received");
+                }
                 byte[] alac = AlacFramer.WrapPcmFrame(samples);
                 uint ts = (uint)(_startTimestamp + (ulong)_framesSent * 352);
                 byte[] packet = _audioCrypto!.BuildPacket(_sequence, ts, _ssrc, first, alac);

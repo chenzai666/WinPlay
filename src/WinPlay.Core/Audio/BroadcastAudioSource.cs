@@ -19,6 +19,7 @@ public sealed class BroadcastAudioSource(IAudioSource inner, int capacitySamples
     private readonly object _lock = new();
     private long _produced; // total interleaved samples ever pulled from inner
     private bool _disposed;
+    private Exception? CaptureError => inner.CaptureError;
 
     /// <summary>Creates a consumer that starts at the current live position.</summary>
     public IAudioSource CreateBranch()
@@ -85,6 +86,7 @@ public sealed class BroadcastAudioSource(IAudioSource inner, int capacitySamples
     {
         private long _cursor = start;
 
+        public Exception? CaptureError => owner.CaptureError;
         public void Read(Span<short> interleavedStereo) => owner.ReadAt(ref _cursor, interleavedStereo);
 
         public void Dispose() { } // branches don't own the shared source
